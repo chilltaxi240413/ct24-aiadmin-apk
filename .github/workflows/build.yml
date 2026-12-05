@@ -5,6 +5,9 @@ on:
   push:
     branches: [ "main", "master" ]
 
+permissions:
+  contents: write
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -32,7 +35,7 @@ jobs:
           "$SDKMGR" --sdk_root="$SDK_DIR" "platform-tools" "platforms;android-34" "build-tools;34.0.0" > /dev/null
           printf "sdk.dir=%s\n" "$SDK_DIR" > local.properties
 
-      - name: Generate Pure Native Android Project
+      - name: Generate Pure Native Android Project v13.0
         run: |
           cat << 'PYEOF' > make_app.py
           import os, struct, zlib
@@ -168,8 +171,8 @@ jobs:
                   applicationId "com.chilltaxi24.aiadmin"
                   minSdk 26
                   targetSdk 34
-                  versionCode 122
-                  versionName "12.2"
+                  versionCode 130
+                  versionName "13.0"
               }
               signingConfigs {
                   release {
@@ -215,6 +218,7 @@ jobs:
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
               <uses-permission android:name="android.permission.WAKE_LOCK" />
               <uses-permission android:name="android.permission.VIBRATE" />
               <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -226,6 +230,10 @@ jobs:
                   </intent>
                   <intent>
                       <action android:name="android.intent.action.DIAL" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.VIEW" />
+                      <data android:scheme="https" />
                   </intent>
               </queries>
 
@@ -255,9 +263,42 @@ jobs:
                       android:enabled="true"
                       android:exported="false"
                       android:foregroundServiceType="dataSync" />
+
+                  <receiver
+                      android:name=".BootReceiver"
+                      android:enabled="true"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                      </intent-filter>
+                  </receiver>
               </application>
           </manifest>
           """)
+
+          write_text("app/src/main/java/com/chilltaxi24/aiadmin/BootReceiver.java", r'''
+          package com.chilltaxi24.aiadmin;
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+
+          public class BootReceiver extends BroadcastReceiver {
+              @Override
+              public void onReceive(Context context, Intent intent) {
+                  if (intent == null || intent.getAction() == null) return;
+                  try {
+                      SharedPreferences prefs = context.getSharedPreferences("ct24_admin_prefs", Context.MODE_PRIVATE);
+                      if ("1".equals(prefs.getString("admin_unlocked", "0"))) {
+                          Intent svc = new Intent(context, AdminKeepAliveService.class);
+                          context.startForegroundService(svc);
+                      }
+                  } catch (Throwable ignored) {}
+              }
+          }
+          ''')
 
           write_text("app/src/main/java/com/chilltaxi24/aiadmin/AdminKeepAliveService.java", r'''
           package com.chilltaxi24.aiadmin;
@@ -267,6 +308,7 @@ jobs:
           import android.app.NotificationManager;
           import android.app.PendingIntent;
           import android.app.Service;
+          import android.content.Context;
           import android.content.Intent;
           import android.content.SharedPreferences;
           import android.content.pm.ServiceInfo;
@@ -291,21 +333,42 @@ jobs:
           public class AdminKeepAliveService extends Service {
               private static final String SUPABASE_URL = "https://nmqaxldrwohyybdzfrwm.supabase.co";
               private static final String SUPABASE_KEY = "sb_publishable_uK3UFaj9SNDA-AGujjfzDg_7GSfo4Ud";
-              private static final String GUARD_CH = "ct24_guard_service";
-              private static final String URGENT_CH = "ct24_wa_urgent_v3";
+              public static final String GUARD_CH = "ct24_guard_service";
+              public static final String URGENT_CH = "ct24_wa_urgent_v3";
+              public static volatile long lastSoundPlayedMs = 0L;
               private ScheduledExecutorService scheduler;
+
+              public static void ensureNotificationChannels(Context ctx) {
+                  NotificationManager nm = ctx.getSystemService(NotificationManager.class);
+                  if (nm == null) return;
+                  NotificationChannel c1 = new NotificationChannel(GUARD_CH, "後台常駐連線狀態", NotificationManager.IMPORTANCE_LOW);
+                  c1.setShowBadge(false);
+                  nm.createNotificationChannel(c1);
+
+                  NotificationChannel c2 = new NotificationChannel(URGENT_CH, "新 WhatsApp 客訊彈窗與鈴聲", NotificationManager.IMPORTANCE_HIGH);
+                  c2.enableVibration(true);
+                  c2.setVibrationPattern(new long[]{0, 350, 120, 350, 120, 500});
+                  c2.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                  Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                  AudioAttributes attrs = new AudioAttributes.Builder()
+                      .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                      .build();
+                  c2.setSound(soundUri, attrs);
+                  nm.createNotificationChannel(c2);
+              }
 
               @Override
               public void onCreate() {
                   super.onCreate();
                   try {
-                      setupChannels();
+                      ensureNotificationChannels(this);
                       Intent openIntent = new Intent(this, MainActivity.class);
                       PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
                       Notification guard = new Notification.Builder(this, GUARD_CH)
                           .setSmallIcon(R.drawable.ic_stat_notify)
-                          .setContentTitle("CT24總台 原生後台連線中")
-                          .setContentText("熄芒實時監聽雙線 WhatsApp 新訊息")
+                          .setContentTitle("CT24總台 後台守護中")
+                          .setContentText("熄芒實時監聽雙線 WhatsApp 客訊")
                           .setOngoing(true)
                           .setContentIntent(pi)
                           .build();
@@ -317,26 +380,6 @@ jobs:
                   } catch (Throwable ignored) {}
                   scheduler = Executors.newSingleThreadScheduledExecutor();
                   scheduler.scheduleWithFixedDelay(this::checkLatestWaMessage, 2, 3, TimeUnit.SECONDS);
-              }
-
-              private void setupChannels() {
-                  NotificationManager nm = getSystemService(NotificationManager.class);
-                  if (nm == null) return;
-                  NotificationChannel c1 = new NotificationChannel(GUARD_CH, "後台常駐連線狀態", NotificationManager.IMPORTANCE_LOW);
-                  c1.setShowBadge(false);
-                  nm.createNotificationChannel(c1);
-
-                  NotificationChannel c2 = new NotificationChannel(URGENT_CH, "新 WhatsApp 客訊彈窗提醒", NotificationManager.IMPORTANCE_HIGH);
-                  c2.enableVibration(true);
-                  c2.setVibrationPattern(new long[]{0, 400, 120, 400, 120, 600});
-                  c2.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-                  Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
-                  AudioAttributes attrs = new AudioAttributes.Builder()
-                      .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
-                      .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                      .build();
-                  c2.setSound(soundUri, attrs);
-                  nm.createNotificationChannel(c2);
               }
 
               private String httpGet(String urlStr) throws Exception {
@@ -359,6 +402,7 @@ jobs:
               private void checkLatestWaMessage() {
                   try {
                       SharedPreferences prefs = getSharedPreferences("ct24_admin_prefs", MODE_PRIVATE);
+                      if (!"1".equals(prefs.getString("admin_unlocked", "0"))) return;
                       long lastId = prefs.getLong("last_wa_msg_id", -1L);
                       String json = httpGet(SUPABASE_URL + "/rest/v1/wa_messages?select=id,thread_id,msg_text&sender_role=eq.cust&thread_id=not.like.grp_*&thread_id=neq.sys_push_config&order=id.desc&limit=1");
                       JSONArray arr = new JSONArray(json);
@@ -374,9 +418,12 @@ jobs:
                           if (!MainActivity.isAppInForeground) {
                               String threadId = m.optString("thread_id", "");
                               String body = m.optString("msg_text", "收到新訊息");
-                              int audIdx = body.indexOf("AUDIO_URL:");
-                              if (audIdx >= 0) body = body.substring(0, audIdx);
-                              body = body.replace("*", "").trim();
+                              String[] tags = new String[]{"AUDIO_URL:", "IMG_URL:", "STICKER_URL:", "VIDEO_URL:"};
+                              for (String t : tags) {
+                                  int idx = body.indexOf(t);
+                                  if (idx >= 0) body = body.substring(0, idx);
+                              }
+                              body = body.replace("🔗", "").replace("*", "").trim();
                               fireUrgentHeadUpNotification((int) (id & 0x7fffffff), threadId, body);
                           }
                       }
@@ -401,7 +448,7 @@ jobs:
                       } catch (Exception ignored) {}
 
                       String title = needHuman
-                          ? "【待真人回覆】" + custName
+                          ? "🚨【待真人回覆】" + custName
                           : (is85 ? "【5225 新客訊】" : "【5432 新客訊】") + custName;
 
                       Intent clickIntent = new Intent(this, MainActivity.class);
@@ -421,6 +468,7 @@ jobs:
                           .setContentIntent(pi)
                           .build();
 
+                      lastSoundPlayedMs = System.currentTimeMillis();
                       NotificationManager nm = getSystemService(NotificationManager.class);
                       if (nm != null) nm.notify(notifId, notif);
                   } catch (Exception ignored) {}
@@ -448,11 +496,19 @@ jobs:
           import android.Manifest;
           import android.app.Activity;
           import android.app.AlertDialog;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
           import android.content.Intent;
+          import android.content.SharedPreferences;
           import android.content.pm.PackageManager;
+          import android.media.Ringtone;
+          import android.media.RingtoneManager;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import android.provider.Settings;
           import android.speech.RecognizerIntent;
           import android.webkit.CookieManager;
           import android.webkit.JavascriptInterface;
@@ -477,10 +533,12 @@ jobs:
               private static final int REQ_PERMS = 3003;
               private WebView webView;
               private ValueCallback<Uri[]> fileUploadCallback;
+              private Ringtone activeFgRingtone;
 
               @Override
               protected void onCreate(Bundle savedInstanceState) {
                   super.onCreate(savedInstanceState);
+                  AdminKeepAliveService.ensureNotificationChannels(this);
                   requestRuntimePermsAndStartService();
 
                   webView = new WebView(this);
@@ -495,10 +553,11 @@ jobs:
                   ws.setJavaScriptEnabled(true);
                   ws.setDomStorageEnabled(true);
                   ws.setDatabaseEnabled(true);
+                  ws.setCacheMode(WebSettings.LOAD_DEFAULT);
                   ws.setMediaPlaybackRequiresUserGesture(false);
                   ws.setAllowFileAccess(true);
                   ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-                  ws.setUserAgentString(ws.getUserAgentString() + " CT24NativeAdminAPK/12.2");
+                  ws.setUserAgentString(ws.getUserAgentString() + " CT24NativeAdminAPK/13.0");
 
                   webView.addJavascriptInterface(new NativeBridge(), "AndroidNative");
 
@@ -526,9 +585,16 @@ jobs:
                       @Override
                       public void onPageFinished(WebView view, String url) {
                           String bridgeJs = "(function(){"
+                              + "try{if(localStorage.getItem('ct24_admin_unlocked_v1')==='1'&&window.AndroidNative){window.AndroidNative.setUnlocked('1');}}catch(e){}"
                               + "var b=document.getElementById('btnTopAppPush');"
-                              + "if(b){b.innerText='原生在線';b.onclick=function(){if(typeof showToast==='function')showToast('原生獨立 APP 後台守護中，熄芒自動彈窗響鈴！');};}"
-                              + "if(window.AndroidNative){window.openVoiceModal=function(){window.AndroidNative.startCantoneseVoice();};}"
+                              + "if(b){b.innerText='🛡️原生在線';b.onclick=function(){if(typeof showToast==='function')showToast('🛡️ 原生獨立 APP 後台守護中，撳 🔔 可揀手機系統鈴聲！');};}"
+                              + "if(window.AndroidNative){"
+                              + "window.openRealPhoneWhatsApp=function(){"
+                              + "var c=(typeof chatThreads!=='undefined')?chatThreads.find(function(x){return x.id===activeChatId;}):null;"
+                              + "if(!c)return;"
+                              + "var d=String(c.id||'').replace(/^(6s_|85_)/,'').replace(/\\D/g,'')||String(c.phone||'').replace(/\\D/g,'');"
+                              + "if(d.length>=8){window.AndroidNative.openExternalUrl('https://wa.me/'+(d.length===8?'852'+d:d));}"
+                              + "};}"
                               + "})();";
                           view.evaluateJavascript(bridgeJs, null);
                       }
@@ -576,16 +642,84 @@ jobs:
                       }
                   });
 
-                  String urlWithVer = HUB_BASE + "&v=" + System.currentTimeMillis();
                   String initThread = getIntent() != null ? getIntent().getStringExtra("target_thread") : null;
                   if (initThread != null && !initThread.isEmpty()) {
-                      webView.loadUrl(urlWithVer + "&thread=" + Uri.encode(initThread));
+                      webView.loadUrl(HUB_BASE + "&thread=" + Uri.encode(initThread));
                   } else {
-                      webView.loadUrl(urlWithVer);
+                      webView.loadUrl(HUB_BASE);
                   }
               }
 
               public class NativeBridge {
+                  @JavascriptInterface
+                  public String isUnlocked() {
+                      SharedPreferences prefs = getSharedPreferences("ct24_admin_prefs", MODE_PRIVATE);
+                      return prefs.getString("admin_unlocked", "0");
+                  }
+
+                  @JavascriptInterface
+                  public void setUnlocked(String val) {
+                      SharedPreferences prefs = getSharedPreferences("ct24_admin_prefs", MODE_PRIVATE);
+                      prefs.edit().putString("admin_unlocked", "1".equals(val) ? "1" : "0").apply();
+                      if ("1".equals(val)) startKeepAliveServiceSafely();
+                  }
+
+                  @JavascriptInterface
+                  public void openSystemSoundSettings() {
+                      runOnUiThread(() -> {
+                          try {
+                              AdminKeepAliveService.ensureNotificationChannels(MainActivity.this);
+                              Intent intent = new Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS);
+                              intent.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+                              intent.putExtra(Settings.EXTRA_CHANNEL_ID, AdminKeepAliveService.URGENT_CH);
+                              startActivity(intent);
+                              Toast.makeText(MainActivity.this, "請點選「音效」自由選擇手機系統鈴聲", Toast.LENGTH_LONG).show();
+                          } catch (Exception e) {
+                              try {
+                                  Intent fallback = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                                  fallback.putExtra(Settings.EXTRA_APP_PACKAGE, getPackageName());
+                                  startActivity(fallback);
+                              } catch (Exception ignored) {}
+                          }
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void playSelectedChannelSound() {
+                      long now = System.currentTimeMillis();
+                      if (now - AdminKeepAliveService.lastSoundPlayedMs < 2000L) return;
+                      AdminKeepAliveService.lastSoundPlayedMs = now;
+                      runOnUiThread(() -> {
+                          try {
+                              NotificationManager nm = getSystemService(NotificationManager.class);
+                              NotificationChannel ch = nm != null ? nm.getNotificationChannel(AdminKeepAliveService.URGENT_CH) : null;
+                              if (ch != null && ch.getImportance() == NotificationManager.IMPORTANCE_NONE) return;
+                              Uri soundUri = (ch != null) ? ch.getSound() : RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+                              if (soundUri != null) {
+                                  if (activeFgRingtone != null && activeFgRingtone.isPlaying()) activeFgRingtone.stop();
+                                  activeFgRingtone = RingtoneManager.getRingtone(getApplicationContext(), soundUri);
+                                  if (activeFgRingtone != null) activeFgRingtone.play();
+                              }
+                              if (ch == null || ch.shouldVibrate()) {
+                                  Vibrator vib = getSystemService(Vibrator.class);
+                                  if (vib != null && vib.hasVibrator()) {
+                                      vib.vibrate(VibrationEffect.createOneShot(260, VibrationEffect.DEFAULT_AMPLITUDE));
+                                  }
+                              }
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
+                  @JavascriptInterface
+                  public void openExternalUrl(String url) {
+                      runOnUiThread(() -> {
+                          try {
+                              Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                              startActivity(i);
+                          } catch (Exception ignored) {}
+                      });
+                  }
+
                   @JavascriptInterface
                   public void startCantoneseVoice() {
                       runOnUiThread(() -> {
@@ -698,22 +832,27 @@ jobs:
               }
           }
           ''')
-          print("Pure native Android project generated successfully!")
+          print("Pure native Android project v13.0 generated successfully!")
           PYEOF
           python3 make_app.py
 
-      - name: Sign & Assemble Release APK
+      - name: Sign, Persist Keystore & Assemble Release APK
         run: |
           if [ ! -f release-key.jks ]; then
             keytool -genkeypair -v -keystore release-key.jks -keyalg RSA -keysize 2048 -validity 10000 \
               -alias ct24admin -storepass ct24admin888 -keypass ct24admin888 \
               -dname "CN=ChillTaxi24, OU=AdminHub, O=CT24, L=HongKong, S=HK, C=HK"
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add release-key.jks
+            git commit -m "Persist release signing keystore" || true
+            git push || true
           fi
           gradle assembleRelease --no-daemon --stacktrace
-          cp app/build/outputs/apk/release/app-release.apk CT24-Admin-v12.2.apk
+          cp app/build/outputs/apk/release/app-release.apk CT24-Admin-v13.0.apk
 
       - name: Upload Native Signed APK
         uses: actions/upload-artifact@v4
         with:
-          name: CT24-Admin-Native-APK
-          path: CT24-Admin-v12.2.apk
+          name: CT24-Admin-Native-APK-v13
+          path: CT24-Admin-v13.0.apk
