@@ -1,0 +1,641 @@
+name: Build CT24 Admin Native APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main", "master" ]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Generate Native Android Project & Icons
+        run: |
+          python3 -m pip install --quiet pillow
+          cat << 'EOF' > generate_project.py
+          import os
+          from PIL import Image, ImageDraw, ImageFont
+
+          def write_file(path, content):
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(content.strip() + "\n")
+
+          # 1. 自動繪製高清霧面午夜黑 × 薄荷綠 App 圖示
+          def make_icon(size, out_path):
+              os.makedirs(os.path.dirname(out_path), exist_ok=True)
+              img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+              d = ImageDraw.Draw(img)
+              r = int(size * 0.22)
+              pad = max(2, int(size * 0.03))
+              d.rounded_rectangle([pad, pad, size - pad, size - pad], radius=r, fill=(11, 17, 24, 255), outline=(52, 211, 153, 255), width=max(2, int(size * 0.035)))
+              pw, ph = int(size * 0.64), int(size * 0.22)
+              px, py = (size - pw) // 2, int(size * 0.15)
+              d.rounded_rectangle([px, py, px + pw, py + ph], radius=int(size * 0.06), fill=(17, 54, 45, 255))
+              font_path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+              f_top = ImageFont.truetype(font_path, max(10, int(size * 0.13))) if os.path.exists(font_path) else ImageFont.load_default()
+              f_mid = ImageFont.truetype(font_path, max(14, int(size * 0.25))) if os.path.exists(font_path) else ImageFont.load_default()
+              f_bot = ImageFont.truetype(font_path, max(9, int(size * 0.10))) if os.path.exists(font_path) else ImageFont.load_default()
+              d.text((size / 2, py + ph / 2), "CT-24", fill=(110, 231, 183, 255), font=f_top, anchor="mm")
+              d.text((size / 2, int(size * 0.56)), "AI HUB", fill=(230, 237, 243, 255), font=f_mid, anchor="mm")
+              d.text((size / 2, int(size * 0.81)), "ADMIN", fill=(148, 163, 184, 255), font=f_bot, anchor="mm")
+              img.save(out_path, "PNG")
+
+          densities = {"mdpi": 48, "hdpi": 72, "xhdpi": 96, "xxhdpi": 144, "xxxhdpi": 192}
+          for den, sz in densities.items():
+              make_icon(sz, f"app/src/main/res/mipmap-{den}/ic_launcher.png")
+
+          # 2. Gradle 設定檔
+          write_file("settings.gradle", r'''
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "CT24AdminHub"
+          include(":app")
+          ''')
+
+          write_file("build.gradle", r'''
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          ''')
+
+          write_file("gradle.properties", r'''
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          ''')
+
+          write_file("app/build.gradle", r'''
+          plugins {
+              id 'com.android.application'
+          }
+          android {
+              namespace 'com.chilltaxi24.aiadmin'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.chilltaxi24.aiadmin"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 120
+                  versionName "12.0"
+              }
+              signingConfigs {
+                  release {
+                      storeFile file("../release-key.jks")
+                      storePassword "ct24admin888"
+                      keyAlias "ct24admin"
+                      keyPassword "ct24admin888"
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                      minifyEnabled false
+                      shrinkResources false
+                  }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          dependencies {
+              implementation 'androidx.appcompat:appcompat:1.7.0'
+              implementation 'androidx.activity:activity:1.9.0'
+              implementation 'androidx.core:core:1.13.1'
+          }
+          ''')
+
+          # 3. AndroidManifest.xml 與深色主題
+          write_file("app/src/main/res/values/styles.xml", r'''
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.NoActionBar">
+                  <item name="android:statusBarColor">#090D12</item>
+                  <item name="android:navigationBarColor">#090D12</item>
+                  <item name="android:windowBackground">#090D12</item>
+              </style>
+          </resources>
+          ''')
+
+          write_file("app/src/main/AndroidManifest.xml", r'''
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.speech.RecognitionService" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.intent.action.DIAL" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:label="CT24總台"
+                  android:usesCleartextTraffic="true"
+                  android:hardwareAccelerated="true"
+                  android:theme="@style/AppTheme">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".AdminKeepAliveService"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
+              </application>
+          </manifest>
+          ''')
+
+          # 4. 原生後台常駐監聽與熄芒彈窗通知服務 AdminKeepAliveService.java
+          write_file("app/src/main/java/com/chilltaxi24/aiadmin/AdminKeepAliveService.java", r'''
+          package com.chilltaxi24.aiadmin;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.BitmapFactory;
+          import android.os.Build;
+          import android.os.IBinder;
+          import androidx.core.app.NotificationCompat;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import java.io.BufferedReader;
+          import java.io.InputStreamReader;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.net.URLEncoder;
+          import java.nio.charset.StandardCharsets;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.ScheduledExecutorService;
+          import java.util.concurrent.TimeUnit;
+
+          public class AdminKeepAliveService extends Service {
+              private static final String SUPABASE_URL = "https://nmqaxldrwohyybdzfrwm.supabase.co";
+              private static final String SUPABASE_KEY = "sb_publishable_uK3UFaj9SNDA-AGujjfzDg_7GSfo4Ud";
+              private static final String GUARD_CH = "ct24_guard_service";
+              private static final String URGENT_CH = "ct24_wa_urgent_alert";
+              private ScheduledExecutorService scheduler;
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  setupChannels();
+                  Intent openIntent = new Intent(this, MainActivity.class);
+                  PendingIntent pi = PendingIntent.getActivity(this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  Notification guard = new NotificationCompat.Builder(this, GUARD_CH)
+                      .setSmallIcon(android.R.drawable.stat_notify_chat)
+                      .setContentTitle("CT24總台 原生後台連線中")
+                      .setContentText("熄芒實時監聽雙線 WhatsApp 新訊息")
+                      .setOngoing(true)
+                      .setContentIntent(pi)
+                      .build();
+                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                      startForeground(1001, guard, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                  } else {
+                      startForeground(1001, guard);
+                  }
+                  scheduler = Executors.newSingleThreadScheduledExecutor();
+                  scheduler.scheduleWithFixedDelay(this::checkLatestWaMessage, 2, 3, TimeUnit.SECONDS);
+              }
+
+              private void setupChannels() {
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  if (nm == null) return;
+                  NotificationChannel c1 = new NotificationChannel(GUARD_CH, "後台常駐連線狀態", NotificationManager.IMPORTANCE_LOW);
+                  c1.setShowBadge(false);
+                  nm.createNotificationChannel(c1);
+
+                  NotificationChannel c2 = new NotificationChannel(URGENT_CH, "新 WhatsApp 客訊彈窗提醒", NotificationManager.IMPORTANCE_HIGH);
+                  c2.enableVibration(true);
+                  c2.setVibrationPattern(new long[]{0, 400, 120, 400, 120, 600});
+                  c2.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+                  nm.createNotificationChannel(c2);
+              }
+
+              private String httpGet(String urlStr) throws Exception {
+                  HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                  conn.setRequestMethod("GET");
+                  conn.setConnectTimeout(4500);
+                  conn.setReadTimeout(4500);
+                  conn.setRequestProperty("apikey", SUPABASE_KEY);
+                  conn.setRequestProperty("Authorization", "Bearer " + SUPABASE_KEY);
+                  try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8))) {
+                      StringBuilder sb = new StringBuilder();
+                      String line;
+                      while ((line = br.readLine()) != null) sb.append(line);
+                      return sb.toString();
+                  } finally {
+                      conn.disconnect();
+                  }
+              }
+
+              private void checkLatestWaMessage() {
+                  try {
+                      SharedPreferences prefs = getSharedPreferences("ct24_admin_prefs", MODE_PRIVATE);
+                      long lastId = prefs.getLong("last_wa_msg_id", -1L);
+                      String json = httpGet(SUPABASE_URL + "/rest/v1/wa_messages?select=id,thread_id,msg_text&sender_role=eq.cust&thread_id=not.like.grp_*&thread_id=neq.sys_push_config&order=id.desc&limit=1");
+                      JSONArray arr = new JSONArray(json);
+                      if (arr.length() == 0) return;
+                      JSONObject m = arr.getJSONObject(0);
+                      long id = m.optLong("id", 0L);
+                      if (lastId == -1L) {
+                          prefs.edit().putLong("last_wa_msg_id", id).apply();
+                          return;
+                      }
+                      if (id > lastId) {
+                          prefs.edit().putLong("last_wa_msg_id", id).apply();
+                          if (!MainActivity.isAppInForeground) {
+                              String threadId = m.optString("thread_id", "");
+                              String body = m.optString("msg_text", "收到新訊息");
+                              int audIdx = body.indexOf("AUDIO_URL:");
+                              if (audIdx >= 0) body = body.substring(0, audIdx);
+                              body = body.replace("🔗", "").replace("*", "").trim();
+                              fireUrgentHeadUpNotification((int) (id & 0x7fffffff), threadId, body);
+                          }
+                      }
+                  } catch (Exception ignored) {}
+              }
+
+              private void fireUrgentHeadUpNotification(int notifId, String threadId, String bodyText) {
+                  try {
+                      boolean is85 = threadId.startsWith("85_");
+                      String custName = threadId.replace("6s_", "").replace("85_", "");
+                      if (custName.startsWith("852") && custName.length() == 11) custName = custName.substring(3);
+                      else if (custName.length() > 8) custName = "+" + custName;
+                      boolean needHuman = false;
+                      try {
+                          String thRes = httpGet(SUPABASE_URL + "/rest/v1/wa_threads?select=customer_name,need_human&thread_id=eq." + URLEncoder.encode(threadId, "UTF-8") + "&limit=1");
+                          JSONArray thArr = new JSONArray(thRes);
+                          if (thArr.length() > 0) {
+                              String n = thArr.getJSONObject(0).optString("customer_name", "");
+                              if (!n.isEmpty()) custName = n;
+                              needHuman = thArr.getJSONObject(0).optBoolean("need_human", false);
+                          }
+                      } catch (Exception ignored) {}
+
+                      String title = needHuman
+                          ? "🚨【待真人回覆】" + custName
+                          : (is85 ? "🟡【5225 新客訊】" : "🟢【5432 新客訊】") + custName;
+
+                      Intent clickIntent = new Intent(this, MainActivity.class);
+                      clickIntent.putExtra("target_thread", threadId);
+                      clickIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                      PendingIntent pi = PendingIntent.getActivity(this, notifId, clickIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+
+                      Notification notif = new NotificationCompat.Builder(this, URGENT_CH)
+                          .setSmallIcon(android.R.drawable.stat_notify_chat)
+                          .setLargeIcon(BitmapFactory.decodeResource(getResources(), R.mipmap.ic_launcher))
+                          .setContentTitle(title)
+                          .setContentText(bodyText.isEmpty() ? "點擊立即進入對話視窗" : bodyText)
+                          .setStyle(new NotificationCompat.BigTextStyle().bigText(bodyText))
+                          .setPriority(NotificationCompat.PRIORITY_MAX)
+                          .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                          .setDefaults(NotificationCompat.DEFAULT_ALL)
+                          .setAutoCancel(true)
+                          .setContentIntent(pi)
+                          .build();
+
+                      NotificationManager nm = getSystemService(NotificationManager.class);
+                      if (nm != null) nm.notify(notifId, notif);
+                  } catch (Exception ignored) {}
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  return START_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (scheduler != null) scheduler.shutdownNow();
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) { return null; }
+          }
+          ''')
+
+          # 5. 原生主視窗 MainActivity.java（整合原生廣東話語音、MP3選檔器、直撥電話及返回鍵優化）
+          write_file("app/src/main/java/com/chilltaxi24/aiadmin/MainActivity.java", r'''
+          package com.chilltaxi24.aiadmin;
+
+          import android.Manifest;
+          import android.app.AlertDialog;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.speech.RecognizerIntent;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.JsResult;
+          import android.webkit.PermissionRequest;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Toast;
+          import androidx.activity.OnBackPressedCallback;
+          import androidx.appcompat.app.AppCompatActivity;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import org.json.JSONObject;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MainActivity extends AppCompatActivity {
+              public static volatile boolean isAppInForeground = false;
+              private static final String HUB_URL = "https://chilltaxi24.online/aiadmin.html?native_apk=1";
+              private static final int REQ_FILE_CHOOSER = 3001;
+              private static final int REQ_SPEECH = 3002;
+              private static final int REQ_PERMS = 3003;
+              private WebView webView;
+              private ValueCallback<Uri[]> fileUploadCallback;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  requestRuntimePermsAndStartService();
+
+                  webView = new WebView(this);
+                  webView.setBackgroundColor(0xFF090D12);
+                  setContentView(webView);
+
+                  WebSettings ws = webView.getSettings();
+                  ws.setJavaScriptEnabled(true);
+                  ws.setDomStorageEnabled(true);
+                  ws.setDatabaseEnabled(true);
+                  ws.setMediaPlaybackRequiresUserGesture(false);
+                  ws.setAllowFileAccess(true);
+                  ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+                  ws.setUserAgentString(ws.getUserAgentString() + " CT24NativeAdminAPK/12.0");
+
+                  webView.addJavascriptInterface(new NativeBridge(), "AndroidNative");
+
+                  webView.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          Uri uri = request.getUrl();
+                          String scheme = uri.getScheme() != null ? uri.getScheme().toLowerCase() : "";
+                          String host = uri.getHost() != null ? uri.getHost().toLowerCase() : "";
+                          if (!scheme.equals("http") && !scheme.equals("https")) {
+                              try { startActivity(new Intent(Intent.ACTION_VIEW, uri)); } catch (Exception ignored) {}
+                              return true;
+                          }
+                          if (host.contains("whatsapp.com") || host.contains("wa.me")) {
+                              try { startActivity(new Intent(Intent.ACTION_VIEW, uri)); } catch (Exception ignored) {}
+                              return true;
+                          }
+                          return false;
+                      }
+
+                      @Override
+                      public void onPageFinished(WebView view, String url) {
+                          String bridgeJs = "(function(){"
+                              + "var b=document.getElementById('btnTopAppPush');"
+                              + "if(b){b.innerText='🛡️原生在線';b.onclick=function(){if(typeof showToast==='function')showToast('🛡️ 原生獨立 APP 後台守護中，熄芒自動彈窗響鈴！');};}"
+                              + "if(window.AndroidNative){window.openVoiceModal=function(){window.AndroidNative.startCantoneseVoice();};}"
+                              + "})();";
+                          view.evaluateJavascript(bridgeJs, null);
+                      }
+                  });
+
+                  webView.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onPermissionRequest(final PermissionRequest request) {
+                          runOnUiThread(() -> request.grant(request.getResources()));
+                      }
+
+                      @Override
+                      public boolean onJsAlert(WebView view, String url, String message, JsResult result) {
+                          new AlertDialog.Builder(MainActivity.this)
+                              .setMessage(message)
+                              .setCancelable(false)
+                              .setPositiveButton("確定", (d, w) -> result.confirm())
+                              .show();
+                          return true;
+                      }
+
+                      @Override
+                      public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
+                          new AlertDialog.Builder(MainActivity.this)
+                              .setMessage(message)
+                              .setCancelable(false)
+                              .setPositiveButton("確定", (d, w) -> result.confirm())
+                              .setNegativeButton("取消", (d, w) -> result.cancel())
+                              .show();
+                          return true;
+                      }
+
+                      @Override
+                      public boolean onShowFileChooser(WebView wv, ValueCallback<Uri[]> filePathCallback, FileChooserParams params) {
+                          if (fileUploadCallback != null) fileUploadCallback.onReceiveValue(null);
+                          fileUploadCallback = filePathCallback;
+                          try {
+                              Intent intent = params.createIntent();
+                              startActivityForResult(intent, REQ_FILE_CHOOSER);
+                          } catch (Exception e) {
+                              fileUploadCallback = null;
+                              return false;
+                          }
+                          return true;
+                      }
+                  });
+
+                  getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+                      @Override
+                      public void handleOnBackPressed() {
+                          webView.evaluateJavascript(
+                              "(function(){var v=document.getElementById('view-inbox');"
+                              + "if(window.innerWidth<768&&v&&v.style.display!=='none'){"
+                              + "var p=v.getAttribute('data-pane');"
+                              + "if(p==='room'||p==='builder'){mobileSwitchView('list');return 'BACK_LIST';}"
+                              + "}return 'NONE';})()",
+                              val -> {
+                                  if (val != null && val.contains("BACK_LIST")) return;
+                                  if (webView.canGoBack()) webView.goBack();
+                                  else moveTaskToBack(true);
+                              }
+                          );
+                      }
+                  });
+
+                  String initThread = getIntent() != null ? getIntent().getStringExtra("target_thread") : null;
+                  if (initThread != null && !initThread.isEmpty()) {
+                      webView.loadUrl(HUB_URL + "&thread=" + Uri.encode(initThread));
+                  } else {
+                      webView.loadUrl(HUB_URL);
+                  }
+              }
+
+              public class NativeBridge {
+                  @JavascriptInterface
+                  public void startCantoneseVoice() {
+                      runOnUiThread(() -> {
+                          try {
+                              Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                              intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                              intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-HK");
+                              intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "請講出廣東話行程拆單...");
+                              startActivityForResult(intent, REQ_SPEECH);
+                          } catch (Exception e) {
+                              Toast.makeText(MainActivity.this, "請使用鍵盤語音咪輸入", Toast.LENGTH_SHORT).show();
+                          }
+                      });
+                  }
+              }
+
+              private void requestRuntimePermsAndStartService() {
+                  List<String> need = new ArrayList<>();
+                  if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      need.add(Manifest.permission.POST_NOTIFICATIONS);
+                  }
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      need.add(Manifest.permission.RECORD_AUDIO);
+                  }
+                  if (!need.isEmpty()) {
+                      ActivityCompat.requestPermissions(this, need.toArray(new String[0]), REQ_PERMS);
+                  }
+                  startKeepAliveServiceSafely();
+              }
+
+              private void startKeepAliveServiceSafely() {
+                  try {
+                      Intent svc = new Intent(this, AdminKeepAliveService.class);
+                      ContextCompat.startForegroundService(this, svc);
+                  } catch (Exception ignored) {}
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+                  super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                  startKeepAliveServiceSafely();
+              }
+
+              @Override
+              protected void onNewIntent(Intent intent) {
+                  super.onNewIntent(intent);
+                  setIntent(intent);
+                  String targetThread = intent.getStringExtra("target_thread");
+                  if (targetThread != null && !targetThread.isEmpty() && webView != null) {
+                      String safeTh = JSONObject.quote(targetThread);
+                      webView.evaluateJavascript("(function(){if(typeof switchMainTab==='function')switchMainTab('inbox');if(typeof openChatThread==='function')openChatThread(" + safeTh + ",false,true);})()", null);
+                  }
+              }
+
+              @Override
+              protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                  super.onActivityResult(requestCode, resultCode, data);
+                  if (requestCode == REQ_FILE_CHOOSER) {
+                      if (fileUploadCallback != null) {
+                          Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+                          fileUploadCallback.onReceiveValue(results);
+                          fileUploadCallback = null;
+                      }
+                  } else if (requestCode == REQ_SPEECH && resultCode == RESULT_OK && data != null) {
+                      ArrayList<String> matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                      if (matches != null && !matches.isEmpty() && webView != null) {
+                          String safeTxt = JSONObject.quote(matches.get(0));
+                          String js = "(function(){var s=" + safeTxt + ";"
+                              + "if(typeof normalizeModernHkTaxiSpeech==='function')s=normalizeModernHkTaxiSpeech(s);"
+                              + "var el=document.getElementById('rawExtractText');"
+                              + "if(el){el.value=s;if(typeof mobileSwitchView==='function'&&window.innerWidth<768)mobileSwitchView('builder');"
+                              + "if(typeof runFullSmartExtract==='function')runFullSmartExtract();}})();";
+                          webView.evaluateJavascript(js, null);
+                      }
+                  }
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  isAppInForeground = true;
+              }
+
+              @Override
+              protected void onPause() {
+                  isAppInForeground = false;
+                  super.onPause();
+              }
+          }
+          ''')
+          print("Project generated successfully!")
+          EOF
+          python3 generate_project.py
+
+      - name: Generate Release Keystore & Compile Signed APK
+        run: |
+          if [ ! -f release-key.jks ]; then
+            keytool -genkeypair -v -keystore release-key.jks -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias ct24admin -storepass ct24admin888 -keypass ct24admin888 \
+              -dname "CN=ChillTaxi24, OU=AdminHub, O=CT24, L=HongKong, S=HK, C=HK"
+          fi
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk CT24總台-v12.0.apk
+
+      - name: Upload Native Signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: CT24-AI總台-Native-APK
+          path: CT24總台-v12.0.apk
